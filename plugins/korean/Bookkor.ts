@@ -7,20 +7,74 @@ import { load as parseHTML } from 'cheerio';
 const DEFAULT_COVER = '';
 
 type $Root = ReturnType<typeof parseHTML>;
+type RawChapter = { name: string; path: string; releaseTime?: string };
 
-type RawChapter = {
-  name: string;
-  path: string;
-  releaseTime?: string;
-  chapterNumber?: number;
+type InertiaTag = {
+  name?: { ko?: string; en?: string } | string;
 };
+
+type InertiaPageData = {
+  props?: {
+    bodyTicket?: string;
+    nextTicket?: string | null;
+    pv?: string;
+    series?: {
+      id?: number;
+      title?: string;
+      description?: string;
+      author?: string;
+      thumbnail?: string | null;
+      tags_string?: string;
+      tags?: InertiaTag[];
+      completed_at?: string | null;
+      metadata?: {
+        cover_src?: string;
+        cover_url?: string;
+        complete?: boolean;
+      };
+    };
+    episode?: {
+      id?: number;
+      content_id?: number;
+      title?: string;
+    };
+  };
+};
+
+type EpisodeBodyResponse = {
+  body?:
+    | string
+    | {
+        type?: string;
+        html?: string;
+        text?: string;
+      };
+  content?: string;
+  html?: string;
+  text?: string;
+  data?: unknown;
+};
+
+const NAV_SLUGS = new Set([
+  '일반소설',
+  '성인소설',
+  'BLGL',
+  '완결소설',
+  '번역소설',
+  'bookmark',
+  'signin',
+  'signup',
+  'live.html',
+]);
 
 class BookkorPlugin implements Plugin.PluginBase {
   id = 'bookkor';
   name = 'Bookkor (북코)';
   icon = 'src/korean/bookkor/icon.png';
   site = 'https://029.bookkor.com';
-  version = '1.1.2';
+  version = '1.1.3';
+
+  private activeOrigin = 'https://029.bookkor.com';
 
   filters = {
     category: {
@@ -37,426 +91,433 @@ class BookkorPlugin implements Plugin.PluginBase {
     },
   } satisfies Filters;
 
-  // ----------------------------------------
-  // Helpers
-  // ----------------------------------------
+  // ---------- helpers ----------
 
-  private async getHtml(path: string): Promise<string> {
-    const url = /^https?:\/\//i.test(path)
-      ? path
-      : new URL(path, this.site).toString();
+  private sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
 
-    const response = await fetchApi(url);
+  private getOrigin(): string {
+    return this.activeOrigin || this.site;
+  }
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${url}`);
+  private syncOriginFromUrl(url?: string): void {
+    if (!url) return;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        this.activeOrigin = parsed.origin;
+      }
+    } catch {
+      // Ignore invalid or non-standard URLs
+    }
+  }
+
+  private async fetchHtml(
+    pathOrUrl: string,
+    delayMs = 0,
+  ): Promise<{ html: string; url: string }> {
+    if (delayMs > 0) {
+      await this.sleep(delayMs);
     }
 
-    return response.text();
+    const target = /^https?:\/\//i.test(pathOrUrl)
+      ? pathOrUrl
+      : `${this.getOrigin()}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+
+    const res = await fetchApi(target);
+    const finalUrl = (res as { url?: string }).url || target;
+    this.syncOriginFromUrl(finalUrl);
+    const html = await res.text();
+    return { html, url: finalUrl };
   }
 
   private toPath(href?: string): string {
     if (!href) return '';
-
-    try {
-      const url = new URL(href, this.site);
-
-      if (url.origin !== new URL(this.site).origin) {
+    let h = href.trim();
+    if (/^https?:\/\//i.test(h)) {
+      try {
+        const parsed = new URL(h);
+        const current = new URL(this.getOrigin());
+        const siteBase = new URL(this.site);
+        if (
+          parsed.hostname !== current.hostname &&
+          parsed.hostname !== siteBase.hostname
+        ) {
+          return '';
+        }
+        h = `${parsed.pathname}${parsed.search}`;
+      } catch {
         return '';
       }
-
-      return url.pathname + url.search;
-    } catch {
-      return '';
     }
+    return h.startsWith('/') ? h : '';
   }
 
-  private absoluteUrl(path?: string): string {
-    if (!path) return DEFAULT_COVER;
-
+  private novelPath(href?: string): string {
+    const p = this.toPath(href);
+    if (!/^\/[^/?#]+$/.test(p)) return '';
+    let slug = p.slice(1);
     try {
-      return new URL(path, this.site).toString();
+      slug = decodeURIComponent(slug);
     } catch {
-      return DEFAULT_COVER;
+      // Keep raw slug if URI decoding fails
+    }
+    return NAV_SLUGS.has(slug) ? '' : p;
+  }
+
+  private absImg(src?: string): string {
+    if (!src) return DEFAULT_COVER;
+    const trimmed = src.trim();
+    if (!trimmed) return DEFAULT_COVER;
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith('//')) return `https:${trimmed}`;
+    if (trimmed.startsWith('/')) return `${this.getOrigin()}${trimmed}`;
+    return `${this.getOrigin()}/storage/${trimmed}`;
+  }
+
+  private extractInertiaPage(html: string): InertiaPageData | null {
+    const $ = parseHTML(html);
+    const rawJson =
+      $('script[data-page="app"]').first().text() ||
+      $('[data-page]').first().attr('data-page') ||
+      '';
+
+    if (!rawJson) return null;
+    try {
+      return JSON.parse(rawJson) as InertiaPageData;
+    } catch {
+      return null;
     }
   }
 
-  private cleanText(value: string): string {
-    return value.replace(/\s+/g, ' ').trim();
+  private formatParagraphs(textOrHtml: string): string {
+    const trimmed = textOrHtml.trim();
+    if (!trimmed) return '';
+    if (/<p[\s>]|<br/i.test(trimmed)) return trimmed;
+
+    return trimmed
+      .split(/\r?\n+/)
+      .map(line => line.trim())
+      .filter(Boolean)
+      .map(line => `<p>${line}</p>`)
+      .join('');
   }
 
-  private getDate(value?: string): string | undefined {
-    if (!value) return undefined;
-
-    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-      const date = new Date(`${value}T00:00:00+09:00`);
-
-      return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+  private extractBodyFromResponse(
+    data: EpisodeBodyResponse | string | null,
+  ): string {
+    if (!data) return '';
+    if (typeof data === 'string') {
+      return this.formatParagraphs(data);
     }
 
-    const date = new Date(value);
+    if (typeof data.body === 'string') {
+      return this.formatParagraphs(data.body);
+    }
 
-    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+    if (data.body && typeof data.body === 'object') {
+      const htmlOrText = data.body.html || data.body.text || '';
+      if (htmlOrText) {
+        return this.formatParagraphs(htmlOrText);
+      }
+    }
+
+    const fallback = data.content || data.html || data.text || '';
+    return fallback ? this.formatParagraphs(fallback) : '';
   }
 
-  private getPageUrl(path: string, page: number): string {
-    const url = new URL(path, this.site);
-
-    url.searchParams.set('page', String(page));
-
-    return url.pathname + url.search;
-  }
-
-  // ----------------------------------------
-  // Popular novels
-  // ----------------------------------------
+  // ---------- list parsing ----------
 
   private parseList(html: string): Plugin.NovelItem[] {
     const $ = parseHTML(html);
+    const map = new Map<string, Plugin.NovelItem>();
 
-    const novels: Plugin.NovelItem[] = [];
-    const seen = new Set<string>();
+    $('a[href]').each((_, a) => {
+      const $a = $(a);
+      if ($a.closest('header, nav, footer').length) return;
 
-    $('a.group[href]').each((_, element) => {
-      const link = $(element);
+      const path = this.novelPath($a.attr('href'));
+      if (!path) return;
 
-      if (link.closest('header, nav, footer').length) {
-        return;
+      const img = $a.find('img').first();
+      const alt = (img.attr('alt') || '').trim();
+      let name = alt && alt.toLowerCase() !== 'banner' ? alt : '';
+      if (!name) {
+        name = $a
+          .find('h1,h2,h3,h4,h5,strong,[class*="title"]')
+          .first()
+          .text()
+          .trim();
+      }
+      if (!name) {
+        name = $a
+          .text()
+          .replace(/\s+/g, ' ')
+          .trim()
+          .split(/\s+(?:\d+H|완결|BL완결|\d+화|외전)/)[0]
+          .trim();
       }
 
-      const path = this.toPath(link.attr('href'));
+      const src =
+        img.attr('data-src') || img.attr('data-lazy-src') || img.attr('src');
+      const cover = src ? this.absImg(src) : '';
 
-      if (!path || seen.has(path)) return;
-
-      const article = link.find('article').first();
-
-      if (!article.length) return;
-
-      const img = article.find('img').first();
-
-      const name = this.cleanText(
-        article.find('h3.tk-title').first().attr('title') ||
-          article.find('h3.tk-title').first().text() ||
-          img.attr('alt') ||
-          '',
-      );
-
-      if (!name) return;
-
-      const cover = this.absoluteUrl(
-        img.attr('data-src') || img.attr('data-lazy-src') || img.attr('src'),
-      );
-
-      seen.add(path);
-
-      novels.push({
-        name,
-        path,
-        cover,
-      });
+      const prev = map.get(path);
+      if (prev) {
+        if (!prev.name && name) prev.name = name;
+        if ((!prev.cover || prev.cover === DEFAULT_COVER) && cover) {
+          prev.cover = cover;
+        }
+      } else {
+        map.set(path, { name, path, cover: cover || DEFAULT_COVER });
+      }
     });
 
-    return novels;
+    return Array.from(map.values()).filter(n => n.name);
   }
+
+  // ---------- popular / latest ----------
 
   async popularNovels(
     pageNo: number,
     { filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
     const category = (filters?.category?.value as string) || '/';
-
-    const url = new URL(category, this.site);
-    url.searchParams.set('page', String(pageNo));
-
-    const html = await this.getHtml(url.pathname + url.search);
-
+    const { html } = await this.fetchHtml(
+      `${encodeURI(category)}?page=${pageNo}`,
+    );
     return this.parseList(html);
   }
 
-  // ----------------------------------------
-  // Chapter parsing
-  // ----------------------------------------
+  // ---------- novel ----------
 
   private parseChapterPage($: $Root): RawChapter[] {
-    const chapters: RawChapter[] = [];
+    const out: RawChapter[] = [];
+    const seen = new Set<string>();
 
-    $('a[data-ep]').each((_, element) => {
-      const link = $(element);
+    $('a[href]').each((_, a) => {
+      const $a = $(a);
+      const path = this.toPath($a.attr('href'));
 
-      const path = this.toPath(link.attr('href'));
+      if (!path || path.split('/').length < 3 || seen.has(path)) return;
 
-      if (!path) return;
+      const raw = $a.text().replace(/\s+/g, ' ').trim();
+      if (!raw || /보기|이전|다음/.test(raw)) return;
 
-      const name = this.cleanText(link.text());
+      const name = raw.replace(/^(.+?화)\s+\d+$/, '$1');
+      const date = /\d{4}-\d{2}-\d{2}/.exec($a.closest('li').text())?.[0];
 
-      if (!name) return;
-
-      const row = link.closest('li');
-
-      // Date is the last span in each chapter row.
-      const dateText = this.cleanText(row.children('span').last().text());
-
-      const releaseTime = this.getDate(dateText);
-
-      // Extract actual chapter number from title.
-      const numberMatch = name.match(/(?:제\s*)?(\d+)\s*화/i);
-
-      chapters.push({
+      seen.add(path);
+      out.push({
         name,
         path,
-        releaseTime,
-        chapterNumber: numberMatch ? parseInt(numberMatch[1], 10) : undefined,
+        releaseTime: date
+          ? new Date(`${date}T00:00:00+09:00`).toISOString()
+          : undefined,
       });
     });
 
-    return chapters;
+    return out;
   }
 
-  private getMaxChapterPage($: $Root): number {
-    let maxPage = 1;
+  private extractGenresFromInertia(page: InertiaPageData | null): string {
+    const series = page?.props?.series;
+    if (!series) return '';
 
-    $('nav[aria-label="회차 목록"] a[href]').each((_, element) => {
-      const href = $(element).attr('href') || '';
-
-      const match = /[?&]page=(\d+)/.exec(href);
-
-      if (match) {
-        maxPage = Math.max(maxPage, parseInt(match[1], 10));
-      }
-    });
-
-    return Math.min(maxPage, 300);
-  }
-
-  // ----------------------------------------
-  // Novel details
-  // ----------------------------------------
-
-  async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const html = await this.getHtml(novelPath);
-    const $ = parseHTML(html);
-
-    // Title
-    const name =
-      this.cleanText(
-        $('[data-testid="info-col"] h1').first().text() ||
-          $('h1').first().text(),
-      ) || 'Untitled';
-
-    // Cover
-    const cover = this.absoluteUrl(
-      $('[data-testid="cover-img"]').attr('src') ||
-        $('meta[property="og:image"]').attr('content'),
-    );
-
-    // Author
-    const author = this.cleanText($('[data-testid="author"]').first().text());
-
-    // Description
-    const summary = this.cleanText(
-      $('[data-testid="desc"]').first().text() ||
-        $('meta[property="og:description"]').attr('content') ||
-        '',
-    );
-
-    // Genres
-    const genres: string[] = [];
-
-    $('[data-testid="genre-row"] a').each((_, element) => {
-      const genre = this.cleanText($(element).text());
-
-      if (genre && !genres.includes(genre)) {
-        genres.push(genre);
-      }
-    });
-
-    // Additional tags
-    $('[data-testid="info-col"] a[href*="tag="]').each((_, element) => {
-      const tag = this.cleanText($(element).text().replace(/^#/, ''));
-
-      if (tag && !genres.includes(tag)) {
-        genres.push(tag);
-      }
-    });
-
-    // Completion status
-    const pageText = this.cleanText($('[data-testid="info-col"]').text());
-
-    const status = /완결/.test(pageText)
-      ? NovelStatus.Completed
-      : NovelStatus.Ongoing;
-
-    // ----------------------------------------
-    // Chapters
-    // ----------------------------------------
-
-    const chapters: RawChapter[] = [];
-    const seen = new Set<string>();
-
-    const addChapters = (list: RawChapter[]) => {
-      let added = 0;
-
-      for (const chapter of list) {
-        if (seen.has(chapter.path)) continue;
-
-        seen.add(chapter.path);
-        chapters.push(chapter);
-        added++;
-      }
-
-      return added;
-    };
-
-    // Load every page, starting at page 1.
-    const MAX_PAGE = 300;
-
-    for (let page = 1; page <= MAX_PAGE; page++) {
-      try {
-        const pageUrl = this.getPageUrl(novelPath, page);
-        const html = await this.getHtml(pageUrl);
-
-        const pageDocument = parseHTML(html);
-        const pageChapters = this.parseChapterPage(pageDocument);
-
-        // A page without chapter entries means we've reached
-        // the end of the chapter list.
-        if (pageChapters.length === 0) {
-          break;
+    const list: string[] = [];
+    if (Array.isArray(series.tags)) {
+      for (const tag of series.tags) {
+        const ko =
+          typeof tag?.name === 'object' ? tag.name?.ko : tag?.name || '';
+        if (ko && !list.includes(ko.trim())) {
+          list.push(ko.trim());
         }
-
-        addChapters(pageChapters);
-      } catch (error) {
-        // Nonexistent pages return 404.
-        console.log(
-          `[Bookkor] Finished chapter pagination at page ${page}`,
-          error,
-        );
-
-        break;
       }
     }
+    if (!list.length && series.tags_string) {
+      for (const part of series.tags_string.split(',')) {
+        const clean = part.trim();
+        if (clean && !list.includes(clean)) list.push(clean);
+      }
+    }
+    return list.join(', ');
+  }
 
-    // Oldest chapters first.
-    chapters.sort((a, b) => {
-      if (a.chapterNumber !== undefined && b.chapterNumber !== undefined) {
-        return a.chapterNumber - b.chapterNumber;
+  async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+    const { html } = await this.fetchHtml(novelPath);
+    const $ = parseHTML(html);
+    const inertia = this.extractInertiaPage(html);
+    const series = inertia?.props?.series;
+
+    const og = (p: string) =>
+      ($(`meta[property="og:${p}"]`).attr('content') || '').trim();
+
+    const name =
+      series?.title?.trim() || $('h1').first().text().trim() || og('title');
+
+    const rawCover =
+      series?.metadata?.cover_src ||
+      series?.metadata?.cover_url ||
+      series?.thumbnail ||
+      og('image') ||
+      '';
+    const cover = rawCover ? this.absImg(rawCover) : DEFAULT_COVER;
+
+    const ogSummary = og('description').replace(/^.*?웹소설\.\s*/, '');
+    let summary = series?.description?.trim() || ogSummary;
+    if (!summary) {
+      $('h1')
+        .first()
+        .parents('div')
+        .eq(1)
+        .find('p')
+        .each((_, p) => {
+          const t = $(p).text().trim();
+          if (t.length > summary.length && !/별점/.test(t)) summary = t;
+        });
+    }
+
+    let genres = this.extractGenresFromInertia(inertia);
+    if (!genres) {
+      const domGenres: string[] = [];
+      $('a[href*="genre="], a[href*="tag="]').each((_, a) => {
+        const t = $(a).text().replace(/^#/, '').trim();
+        if (t && !domGenres.includes(t)) domGenres.push(t);
+      });
+      genres = domGenres.join(', ');
+    }
+
+    const info = $('h1').first().parents('div').eq(1).text();
+    const status =
+      series?.metadata?.complete ||
+      Boolean(series?.completed_at) ||
+      /완결/.test(info)
+        ? NovelStatus.Completed
+        : NovelStatus.Ongoing;
+
+    const chapters: RawChapter[] = this.parseChapterPage($);
+    const seen = new Set(chapters.map(c => c.path));
+
+    const total = parseInt(
+      (/총\s*([\d,]+)\s*화/.exec($('body').text())?.[1] || '0').replace(
+        /,/g,
+        '',
+      ),
+      10,
+    );
+    let maxLinked = 1;
+    $('a[href*="page="]').each((_, a) => {
+      const m = /[?&]page=(\d+)/.exec($(a).attr('href') || '');
+      if (m) maxLinked = Math.max(maxLinked, parseInt(m[1], 10));
+    });
+
+    const MAX_PAGE = 300;
+    let page = 2;
+    while (page <= MAX_PAGE && (seen.size < total || page <= maxLinked)) {
+      let pageChapters: RawChapter[] = [];
+      try {
+        const res = await this.fetchHtml(`${novelPath}?page=${page}`, 500);
+        pageChapters = this.parseChapterPage(parseHTML(res.html));
+      } catch {
+        break;
       }
 
-      return 0;
-    });
+      let added = 0;
+      for (const ch of pageChapters) {
+        if (!seen.has(ch.path)) {
+          seen.add(ch.path);
+          chapters.push(ch);
+          added++;
+        }
+      }
+      if (!added) break;
+      page++;
+    }
+
+    chapters.reverse();
 
     return {
       path: novelPath,
       name,
       cover,
-      author,
-      genres: genres.join(', '),
       summary,
+      genres,
       status,
-
-      chapters: chapters.map((chapter, index) => ({
-        ...chapter,
-        chapterNumber: chapter.chapterNumber ?? index + 1,
-      })),
+      chapters: chapters.map((c, i) => ({ ...c, chapterNumber: i + 1 })),
     };
   }
 
-  // ----------------------------------------
-  // Chapter content
-  // ----------------------------------------
+  // ---------- chapter ----------
 
-  private extractContent($: $Root): string {
-    const selectors = [
-      '.novel-reader-wrap article.novel-reader',
-      'article.novel-reader',
-      '.novel-reader',
+  private extractDomFallback($: $Root): string {
+    const known = [
+      '#novel-content',
+      '.novel-content',
+      '#chapter-content',
+      '.chapter-content',
+      '.viewer-text',
+      '#viewer',
+      '.viewer',
     ];
 
-    for (const selector of selectors) {
-      const content = $(selector).first();
-
-      if (!content.length) continue;
-
-      const clone = content.clone();
-
-      // Remove unwanted elements without removing
-      // the actual reading paragraphs.
-      clone
-        .find(
-          'script, style, iframe, noscript, button, form, nav, header, footer, ins',
-        )
-        .remove();
-
-      // Preserve original paragraph HTML, including:
-      // nv-say, nv-think, nv-q and other formatting.
-      const html = clone.html()?.trim() || '';
-
-      // Verify that actual readable text exists.
-      const text = clone.text().replace(/\s+/g, ' ').trim();
-
-      if (text.length >= 30) {
-        return html;
+    for (const s of known) {
+      const c = $(s).first();
+      if (c.length && c.text().trim().length > 200) {
+        c.find(
+          'script, style, ins, iframe, noscript, nav, header, footer, form, button, select, a[href^="http"], img[alt="banner"]',
+        ).remove();
+        return this.formatParagraphs(c.html() || c.text());
       }
     }
-
     return '';
-  }
-
-  private async delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const MAX_ATTEMPTS = 5;
-    const RETRY_DELAY = 1500;
+    const { html, url: resolvedUrl } = await this.fetchHtml(chapterPath);
+    const inertia = this.extractInertiaPage(html);
+    const episodeId = inertia?.props?.episode?.id;
+    const bodyTicket = inertia?.props?.bodyTicket;
 
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      try {
-        const html = await this.getHtml(chapterPath);
-        const $ = parseHTML(html);
+    if (episodeId && bodyTicket) {
+      const origin = this.getOrigin();
+      const res = await fetchApi(`${origin}/_eb/${episodeId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Origin: origin,
+          Referer: resolvedUrl,
+        },
+        body: JSON.stringify({
+          t: bodyTicket,
+          p: '',
+          f: '',
+        }),
+      });
 
-        const content = this.extractContent($);
-
-        if (content) {
-          console.log(
-            `[Bookkor] Chapter loaded successfully on attempt ${attempt}`,
-          );
-
-          return content;
-        }
-
-        console.log(
-          `[Bookkor] Content not ready, attempt ${attempt}/${MAX_ATTEMPTS}`,
-        );
-      } catch (error) {
-        console.warn(
-          `[Bookkor] Chapter request failed, attempt ${attempt}`,
-          error,
-        );
-      }
-
-      if (attempt < MAX_ATTEMPTS) {
-        await this.delay(RETRY_DELAY);
+      const data = (await res
+        .json()
+        .catch(() => null)) as EpisodeBodyResponse | null;
+      const bodyHtml = this.extractBodyFromResponse(data);
+      if (bodyHtml) {
+        return bodyHtml;
       }
     }
 
-    console.error(
-      '[Bookkor] Failed to load chapter after retries:',
-      chapterPath,
-    );
-
-    return '';
+    return this.extractDomFallback(parseHTML(html));
   }
 
-  // ----------------------------------------
-  // Search
-  // ----------------------------------------
+  // ---------- search ----------
 
   async searchNovels(
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
     const term = encodeURIComponent(searchTerm);
+    const norm = (s: string) => s.replace(/\s+/g, '').toLowerCase();
+    const wanted = norm(searchTerm);
 
     const candidates = [
       `/?q=${term}`,
@@ -466,33 +527,18 @@ class BookkorPlugin implements Plugin.PluginBase {
       `/search?q=${term}`,
     ];
 
-    for (const candidate of candidates) {
+    for (const c of candidates) {
       try {
-        const url = new URL(candidate, this.site);
-        url.searchParams.set('page', String(pageNo));
-
-        const html = await this.getHtml(url.pathname + url.search);
-
+        const sep = c.includes('?') ? '&' : '?';
+        const { html } = await this.fetchHtml(`${c}${sep}page=${pageNo}`, 300);
         const novels = this.parseList(html);
-
-        if (novels.length) {
-          return novels;
-        }
+        if (novels.some(n => norm(n.name).includes(wanted))) return novels;
       } catch {
-        // Continue trying possible search endpoints.
+        // Try next search endpoint candidate
       }
     }
-
     return [];
   }
-
-  // ----------------------------------------
-  // URL resolution
-  // ----------------------------------------
-
-  resolveUrl = (path: string) => {
-    return this.absoluteUrl(path);
-  };
 }
 
 export default new BookkorPlugin();
