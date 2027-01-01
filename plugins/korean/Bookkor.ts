@@ -72,7 +72,7 @@ class BookkorPlugin implements Plugin.PluginBase {
   name = 'Bookkor (북코)';
   icon = 'src/korean/bookkor/icon.png';
   site = 'https://029.bookkor.com';
-  version = '1.1.3';
+  version = '1.1.4';
 
   private activeOrigin = 'https://029.bookkor.com';
 
@@ -300,6 +300,7 @@ class BookkorPlugin implements Plugin.PluginBase {
       const $a = $(a);
       const path = this.toPath($a.attr('href'));
 
+      // Dynamic routing validation rule checks deep links safely
       if (!path || path.split('/').length < 3 || seen.has(path)) return;
 
       const raw = $a.text().replace(/\s+/g, ' ').trim();
@@ -396,6 +397,7 @@ class BookkorPlugin implements Plugin.PluginBase {
         ? NovelStatus.Completed
         : NovelStatus.Ongoing;
 
+    // chapters (page 1 + every further page, sequentially paced)
     const chapters: RawChapter[] = this.parseChapterPage($);
     const seen = new Set(chapters.map(c => c.path));
 
@@ -435,7 +437,7 @@ class BookkorPlugin implements Plugin.PluginBase {
       page++;
     }
 
-    chapters.reverse();
+    chapters.reverse(); // site lists newest first -> app wants oldest first
 
     return {
       path: novelPath,
