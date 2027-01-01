@@ -20,7 +20,7 @@ class BookkorPlugin implements Plugin.PluginBase {
   name = 'Bookkor (북코)';
   icon = 'src/korean/bookkor/icon.png';
   site = 'https://029.bookkor.com';
-  version = '1.1.0';
+  version = '1.1.1';
 
   filters = {
     category: {
