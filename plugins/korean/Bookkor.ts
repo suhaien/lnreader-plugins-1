@@ -47,6 +47,11 @@ class BookkorPlugin implements Plugin.PluginBase {
       : new URL(path, this.site).toString();
 
     const response = await fetchApi(url);
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${url}`);
+    }
+
     return response.text();
   }
 
@@ -96,6 +101,7 @@ class BookkorPlugin implements Plugin.PluginBase {
 
   private getPageUrl(path: string, page: number): string {
     const url = new URL(path, this.site);
+
     url.searchParams.set('page', String(page));
 
     return url.pathname + url.search;
@@ -288,67 +294,52 @@ class BookkorPlugin implements Plugin.PluginBase {
     const seen = new Set<string>();
 
     const addChapters = (list: RawChapter[]) => {
+      let added = 0;
+
       for (const chapter of list) {
         if (seen.has(chapter.path)) continue;
 
         seen.add(chapter.path);
         chapters.push(chapter);
+        added++;
       }
+
+      return added;
     };
 
-    // First page is included in the details HTML.
-    addChapters(this.parseChapterPage($));
-
-    // Fetch subsequent pages sequentially.
-    // The visible pagination may only expose a limited
-    // window of page numbers.
+    // Load every page, starting at page 1.
     const MAX_PAGE = 300;
-    const BATCH_SIZE = 5;
 
-    for (let start = 2; start <= MAX_PAGE; start += BATCH_SIZE) {
-      const pages = Array.from(
-        {
-          length: BATCH_SIZE,
-        },
-        (_, index) => start + index,
-      ).filter(page => page <= MAX_PAGE);
+    for (let page = 1; page <= MAX_PAGE; page++) {
+      try {
+        const pageUrl = this.getPageUrl(novelPath, page);
+        const html = await this.getHtml(pageUrl);
 
-      const results = await Promise.all(
-        pages.map(async page => {
-          try {
-            const html = await this.getHtml(this.getPageUrl(novelPath, page));
+        const pageDocument = parseHTML(html);
+        const pageChapters = this.parseChapterPage(pageDocument);
 
-            return this.parseChapterPage(parseHTML(html));
-          } catch {
-            return [];
-          }
-        }),
-      );
+        // A page without chapter entries means we've reached
+        // the end of the chapter list.
+        if (pageChapters.length === 0) {
+          break;
+        }
 
-      let added = 0;
+        addChapters(pageChapters);
+      } catch (error) {
+        // Nonexistent pages return 404.
+        console.log(
+          `[Bookkor] Finished chapter pagination at page ${page}`,
+          error,
+        );
 
-      for (const list of results) {
-        const before = seen.size;
-
-        addChapters(list);
-
-        added += seen.size - before;
-      }
-
-      // Stop when an entire batch contains no new chapters.
-      if (added === 0) {
         break;
       }
     }
 
-    // The site displays newest chapters first.
-    // The reader expects oldest chapters first.
+    // Oldest chapters first.
     chapters.sort((a, b) => {
-      const numA = a.chapterNumber ?? 0;
-      const numB = b.chapterNumber ?? 0;
-
-      if (numA && numB) {
-        return numA - numB;
+      if (a.chapterNumber !== undefined && b.chapterNumber !== undefined) {
+        return a.chapterNumber - b.chapterNumber;
       }
 
       return 0;
@@ -375,34 +366,60 @@ class BookkorPlugin implements Plugin.PluginBase {
   // ----------------------------------------
 
   private extractContent($: $Root): string {
-    const content = $('article.novel-reader').first();
+    const selectors = [
+      '.novel-reader-wrap article.novel-reader',
+      'article.novel-reader',
+      '.novel-reader',
+    ];
 
-    if (!content.length) {
-      return '';
+    for (const selector of selectors) {
+      const content = $(selector).first();
+
+      if (!content.length) continue;
+
+      const clone = content.clone();
+
+      // Remove unwanted elements without removing
+      // the actual reading paragraphs.
+      clone
+        .find(
+          'script, style, iframe, noscript, button, form, nav, header, footer, ins',
+        )
+        .remove();
+
+      // Preserve original paragraph HTML, including:
+      // nv-say, nv-think, nv-q and other formatting.
+      const html = clone.html()?.trim() || '';
+
+      // Verify that actual readable text exists.
+      const text = clone.text().replace(/\s+/g, ' ').trim();
+
+      if (text.length >= 30) {
+        return html;
+      }
     }
 
-    // Remove non-reading elements, if present.
-    content
-      .find(
-        'script, style, iframe, noscript, button, form, ' +
-          'nav, header, footer, ins',
-      )
-      .remove();
-
-    // Preserve paragraph classes such as:
-    // nv-say   = dialogue
-    // nv-think = character thoughts
-    //
-    // Return the original HTML so the reader can
-    // retain paragraph formatting and line breaks.
-    return content.html()?.trim() || '';
+    return '';
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
     const html = await this.getHtml(chapterPath);
     const $ = parseHTML(html);
 
-    return this.extractContent($);
+    const content = this.extractContent($);
+
+    if (!content) {
+      console.warn('[Bookkor] Chapter extraction failed', {
+        chapterPath,
+        title: $('title').text(),
+        htmlLength: html.length,
+        bodyLength: $('body').text().length,
+        readerFound: $('.novel-reader').length,
+        readerWrapFound: $('.novel-reader-wrap').length,
+      });
+    }
+
+    return content;
   }
 
   // ----------------------------------------
