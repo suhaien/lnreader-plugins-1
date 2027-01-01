@@ -20,7 +20,7 @@ class BookkorPlugin implements Plugin.PluginBase {
   name = 'Bookkor (북코)';
   icon = 'src/korean/bookkor/icon.png';
   site = 'https://029.bookkor.com';
-  version = '1.1.1';
+  version = '1.1.2';
 
   filters = {
     category: {
@@ -402,24 +402,50 @@ class BookkorPlugin implements Plugin.PluginBase {
     return '';
   }
 
+  private async delay(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
   async parseChapter(chapterPath: string): Promise<string> {
-    const html = await this.getHtml(chapterPath);
-    const $ = parseHTML(html);
+    const MAX_ATTEMPTS = 5;
+    const RETRY_DELAY = 1500;
 
-    const content = this.extractContent($);
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        const html = await this.getHtml(chapterPath);
+        const $ = parseHTML(html);
 
-    if (!content) {
-      console.warn('[Bookkor] Chapter extraction failed', {
-        chapterPath,
-        title: $('title').text(),
-        htmlLength: html.length,
-        bodyLength: $('body').text().length,
-        readerFound: $('.novel-reader').length,
-        readerWrapFound: $('.novel-reader-wrap').length,
-      });
+        const content = this.extractContent($);
+
+        if (content) {
+          console.log(
+            `[Bookkor] Chapter loaded successfully on attempt ${attempt}`,
+          );
+
+          return content;
+        }
+
+        console.log(
+          `[Bookkor] Content not ready, attempt ${attempt}/${MAX_ATTEMPTS}`,
+        );
+      } catch (error) {
+        console.warn(
+          `[Bookkor] Chapter request failed, attempt ${attempt}`,
+          error,
+        );
+      }
+
+      if (attempt < MAX_ATTEMPTS) {
+        await this.delay(RETRY_DELAY);
+      }
     }
 
-    return content;
+    console.error(
+      '[Bookkor] Failed to load chapter after retries:',
+      chapterPath,
+    );
+
+    return '';
   }
 
   // ----------------------------------------
